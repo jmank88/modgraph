@@ -1,0 +1,21 @@
+stdin go-mod-graph.txt
+exec modgraph -prefix github.com/example/
+cmp stdout go.md
+
+-- go-mod-graph.txt --
+github.com/example/a github.com/example/b
+github.com/example/a github.com/example/d
+github.com/example/b github.com/example/a
+github.com/example/x github.com/example/b
+github.com/example/x github.com/example/d
+
+-- go.md --
+	a --> b
+	a --> d
+	click a href "https://github.com/example/a"
+	b --> a
+	click b href "https://github.com/example/b"
+	d
+	click d href "https://github.com/example/d"
+	x --> b
+	click x href "https://github.com/example/x"
