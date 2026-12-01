@@ -14,13 +14,9 @@ import (
 	"strings"
 )
 
+// main runs the modgraph CLI with standard OS arguments and streams.
 func main() {
-	os.Exit(Main())
-}
-
-// Main runs the modgraph CLI with standard OS arguments and streams.
-func Main() int {
-	return run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -90,17 +86,18 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	deps.transitiveReduction(logger, *verbose)
 
+	var out strings.Builder
 	for m, ds := range deps.depsSorted() {
 		if len(ds) == 0 {
-			fmt.Fprintf(stdout, "\t%s\n", m)
+			fmt.Fprintf(&out, "\t%s\n", m)
 		} else {
 			slices.Sort(ds)
 			for _, d := range ds {
-				fmt.Fprintf(stdout, "\t%s --> %s\n", m, d)
+				fmt.Fprintf(&out, "\t%s --> %s\n", m, d)
 			}
 		}
 		repo, _, _ := strings.Cut(m, "/")
-		fmt.Fprintf(stdout, "\tclick %s href \"https://%s%s\"\n", m, *prefix, repo)
+		fmt.Fprintf(&out, "\tclick %s href \"https://%s%s\"\n", m, *prefix, repo)
 	}
 
 	var subgraphs []string
@@ -121,21 +118,26 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		subgraphs = append(subgraphs, sgID)
 
 		slices.Sort(mods)
-		fmt.Fprintf(stdout, "\n\tsubgraph %s[%s]\n", sgID, repo)
+		fmt.Fprintf(&out, "\n\tsubgraph %s[%s]\n", sgID, repo)
 		for _, mod := range mods {
-			fmt.Fprintf(stdout, "\t\t %s\n", mod)
+			fmt.Fprintf(&out, "\t\t %s\n", mod)
 		}
-		fmt.Fprintln(stdout, "\tend")
-		fmt.Fprintf(stdout, "\tclick %s href \"https://%s%s\"\n", sgID, *prefix, repo)
+		fmt.Fprintln(&out, "\tend")
+		fmt.Fprintf(&out, "\tclick %s href \"https://%s%s\"\n", sgID, *prefix, repo)
 	}
 
 	if len(subgraphs) > 0 {
-		fmt.Fprintln(stdout, "\n\tclassDef outline stroke-dasharray:6,fill:none;")
-		fmt.Fprintf(stdout, "\tclass %s outline\n", strings.Join(subgraphs, ","))
+		fmt.Fprintln(&out, "\n\tclassDef outline stroke-dasharray:6,fill:none;")
+		fmt.Fprintf(&out, "\tclass %s outline\n", strings.Join(subgraphs, ","))
+	}
+	if _, err := io.WriteString(stdout, out.String()); err != nil {
+		logger.Error("Failed to write output", "err", err)
+		return 1
 	}
 	return 0
 }
 
+// isSafePrefix reports whether s matches ^[A-Za-z0-9._~:/-]+$.
 func isSafePrefix(s string) bool {
 	if s == "" {
 		return false
@@ -152,6 +154,7 @@ func isSafePrefix(s string) bool {
 	return true
 }
 
+// isSafeModPath reports whether s matches ^[A-Za-z0-9._~/-]+$.
 func isSafeModPath(s string) bool {
 	if s == "" {
 		return false

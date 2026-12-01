@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -20,7 +19,7 @@ import (
 var update = flag.Bool("update", false, "update testscript golden files")
 
 func TestMain(m *testing.M) {
-	os.Exit(testscript.RunMain(m, map[string]func() int{"modgraph": Main}))
+	testscript.Main(m, map[string]func(){"modgraph": main})
 }
 
 func TestScripts(t *testing.T) {
@@ -240,6 +239,12 @@ func (failingReader) Read([]byte) (int, error) {
 	return 0, errors.New("boom read error")
 }
 
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, errors.New("boom write error")
+}
+
 func TestRun_CLIAndEdgeCases(t *testing.T) {
 	t.Run("missing_prefix", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
@@ -342,6 +347,19 @@ func TestRun_CLIAndEdgeCases(t *testing.T) {
 		}
 		if !strings.Contains(errBuf.String(), "Failed to read input") {
 			t.Fatalf("expected Failed to read input, got: %s", errBuf.String())
+		}
+	})
+
+	t.Run("stdout_write_error", func(t *testing.T) {
+		var errBuf bytes.Buffer
+		in := "github.com/example/a github.com/example/b\n" +
+			"github.com/example/b github.com/example/b/v2\n"
+		code := run([]string{"-prefix", "github.com/example/"}, strings.NewReader(in), failingWriter{}, &errBuf)
+		if code != 1 {
+			t.Fatalf("got exit %d, want 1; stderr=%s", code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "Failed to write output") {
+			t.Fatalf("expected Failed to write output, got: %s", errBuf.String())
 		}
 	})
 
