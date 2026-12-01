@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,93 +14,169 @@ import (
 	"strings"
 )
 
-var (
-	prefix       = flag.String("prefix", "", "prefix to filter")
-	verbose      = flag.Bool("v", false, "verbose mode")
-	detectCycles = flag.Bool("detect-cycles", false,
-		"fail if the module-name graph (versions collapsed) contains cycles")
-)
-
+// main runs the modgraph CLI with standard OS arguments and streams.
 func main() {
-	os.Exit(Main())
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-func Main() int {
-	flag.Parse()
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("modgraph", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	prefix := fs.String("prefix", "", "prefix to filter")
+	verbose := fs.Bool("v", false, "verbose mode")
+	detectCycles := fs.Bool("detect-cycles", false,
+		"fail if the module-name graph (versions collapsed) contains cycles")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	logger := slog.Default()
+	if stderr != os.Stderr {
+		logger = slog.New(slog.NewTextHandler(stderr, nil))
+	}
+
 	if *prefix == "" {
-		slog.Error("Must provide -prefix")
+		logger.Error("Must provide -prefix")
+		return 1
+	}
+	if strings.HasPrefix(*prefix, "http://") || strings.HasPrefix(*prefix, "https://") {
+		logger.Error("Invalid -prefix: omit URL scheme", "prefix", *prefix)
+		return 1
+	}
+	if !isSafePrefix(*prefix) {
+		logger.Error("Invalid -prefix: contains unsafe characters", "prefix", *prefix)
 		return 1
 	}
 
 	deps := newState()
-	for mod, dep := range scanDeps(os.Stdin) {
+	var scanErr error
+	for mod, dep := range scanDeps(stdin, logger, *verbose, &scanErr) {
 		if !strings.HasPrefix(mod, *prefix) || !strings.HasPrefix(dep, *prefix) {
 			if *verbose {
-				slog.Info("Prefix mismatch", "mod", mod, "dep", dep, "prefix", *prefix)
+				logger.Info("Prefix mismatch", "mod", mod, "dep", dep, "prefix", *prefix)
 			}
 			continue
 		}
 
 		modPath, depPath := strings.TrimPrefix(mod, *prefix), strings.TrimPrefix(dep, *prefix)
+		if modPath == "" || depPath == "" || strings.HasPrefix(modPath, "/") || strings.HasPrefix(depPath, "/") {
+			logger.Error("Invalid trimmed module path: ensure -prefix ends with '/'", "prefix", *prefix, "mod", mod, "dep", dep)
+			return 1
+		}
 		deps.add(modPath, depPath)
+	}
+	if scanErr != nil {
+		logger.Error("Failed to read input", "err", scanErr)
+		return 1
 	}
 
 	if *detectCycles {
 		cycles := deps.findCycles()
 		for _, c := range cycles {
-			slog.Error("Cycle detected", "path", strings.Join(c, " -> "))
+			logger.Error("Cycle detected", "path", strings.Join(c, " -> "))
 		}
 		if len(cycles) > 0 {
 			return 2
 		}
 	}
 
-	deps.transitiveReduction()
+	deps.transitiveReduction(logger, *verbose)
 
+	var out strings.Builder
 	for m, ds := range deps.depsSorted() {
 		if len(ds) == 0 {
-			fmt.Printf("\t%s\n", m)
+			fmt.Fprintf(&out, "\t%s\n", m)
 		} else {
 			slices.Sort(ds)
 			for _, d := range ds {
-				fmt.Printf("\t%s --> %s\n", m, d)
+				fmt.Fprintf(&out, "\t%s --> %s\n", m, d)
 			}
 		}
 		repo, _, _ := strings.Cut(m, "/")
-		fmt.Printf("\tclick %s href \"https://%s%s\"\n", m, *prefix, repo)
+		fmt.Fprintf(&out, "\tclick %s href \"https://%s%s\"\n", m, *prefix, repo)
 	}
 
 	var subgraphs []string
 	for repo, mods := range deps.reposSorted() {
 		if len(mods) <= 1 {
 			if *verbose {
-				slog.Info("Skipping repo with single module", "repo", repo, "mods", mods)
+				logger.Info("Skipping repo with single module", "repo", repo, "mods", mods)
 			}
 			continue
 		}
-		subgraphs = append(subgraphs, repo+"-repo")
+		sgID := repo + "-repo"
+		for {
+			if _, exists := deps.seen[sgID]; !exists {
+				break
+			}
+			sgID += "-subgraph"
+		}
+		subgraphs = append(subgraphs, sgID)
 
 		slices.Sort(mods)
-		fmt.Printf("\n\tsubgraph %[1]s-repo[%[1]s]\n", repo)
+		fmt.Fprintf(&out, "\n\tsubgraph %s[%s]\n", sgID, repo)
 		for _, mod := range mods {
-			fmt.Printf("\t\t %s\n", mod)
+			fmt.Fprintf(&out, "\t\t %s\n", mod)
 		}
-		fmt.Println("\tend")
-		fmt.Printf("\tclick %[1]s-repo href \"https://%s%[1]s\"\n", repo, *prefix)
+		fmt.Fprintln(&out, "\tend")
+		fmt.Fprintf(&out, "\tclick %s href \"https://%s%s\"\n", sgID, *prefix, repo)
 	}
 
 	if len(subgraphs) > 0 {
-		fmt.Println("\n\tclassDef outline stroke-dasharray:6,fill:none;")
-		fmt.Printf("\tclass %s outline\n", strings.Join(subgraphs, ","))
+		fmt.Fprintln(&out, "\n\tclassDef outline stroke-dasharray:6,fill:none;")
+		fmt.Fprintf(&out, "\tclass %s outline\n", strings.Join(subgraphs, ","))
+	}
+	if _, err := io.WriteString(stdout, out.String()); err != nil {
+		logger.Error("Failed to write output", "err", err)
+		return 1
 	}
 	return 0
 }
 
+// isSafePrefix reports whether s matches ^[A-Za-z0-9._~:/-]+$.
+func isSafePrefix(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		switch {
+		case isAlphaNum, c == '.', c == '_', c == '~', c == ':', c == '/', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isSafeModPath reports whether s matches ^[A-Za-z0-9._~/-]+$.
+func isSafeModPath(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		switch {
+		case isAlphaNum, c == '.', c == '_', c == '~', c == '/', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // scanDeps returns parsed modules from go mod graph output
 // Example: module@version dep-module@version
-func scanDeps(r io.Reader) iter.Seq2[string, string] {
+func scanDeps(r io.Reader, logger *slog.Logger, verbose bool, scanErr *error) iter.Seq2[string, string] {
 	return func(yield func(string, string) bool) {
 		scanner := bufio.NewScanner(r)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		var total, invalid int
 		for scanner.Scan() {
 			total++
@@ -110,49 +187,60 @@ func scanDeps(r io.Reader) iter.Seq2[string, string] {
 			parts := strings.Split(line, " ")
 			if len(parts) != 2 {
 				invalid++
-				slog.Warn("Invalid line: expected one space", "spaces", len(parts)-1, "line", line)
+				logger.Warn("Invalid line: expected one space", "spaces", len(parts)-1, "line", line)
 				continue
 			}
 
 			mod, _, _ := strings.Cut(parts[0], "@")
 			dep, _, _ := strings.Cut(parts[1], "@")
+			if !isSafeModPath(mod) || !isSafeModPath(dep) {
+				invalid++
+				logger.Warn("Invalid module path", "mod", mod, "dep", dep)
+				continue
+			}
 			if !yield(mod, dep) {
 				return
 			}
 		}
-		if *verbose {
-			slog.Info("Scanned lines", "total", total, "invalid", invalid)
-		}
 		if err := scanner.Err(); err != nil {
-			slog.Error("Failed to read input", "err", err)
-			os.Exit(1)
+			if scanErr != nil {
+				*scanErr = err
+			}
+			return
+		}
+		if verbose {
+			logger.Info("Scanned lines", "total", total, "invalid", invalid)
 		}
 	}
 }
 
 type state struct {
-	deps  map[string][]string // [path][]path
-	seen  map[string]struct{} // [path]
-	repos map[string][]string // [repo][]path
+	deps   map[string][]string            // [path][]path
+	depSet map[string]map[string]struct{} // [path][path]
+	seen   map[string]struct{}            // [path]
+	repos  map[string][]string            // [repo][]path
 }
 
 func newState() *state {
 	return &state{
-		deps:  make(map[string][]string),
-		seen:  make(map[string]struct{}),
-		repos: make(map[string][]string),
+		deps:   make(map[string][]string),
+		depSet: make(map[string]map[string]struct{}),
+		seen:   make(map[string]struct{}),
+		repos:  make(map[string][]string),
 	}
 }
 
 func (s *state) add(mod, dep string) {
 	s.sawMod(mod)
 	s.sawMod(dep)
-	if d, ok := s.deps[mod]; ok {
-		if !slices.Contains(d, dep) {
-			s.deps[mod] = append(d, dep)
-		}
-	} else {
-		s.deps[mod] = []string{dep}
+	set, ok := s.depSet[mod]
+	if !ok {
+		set = make(map[string]struct{})
+		s.depSet[mod] = set
+	}
+	if _, exists := set[dep]; !exists {
+		set[dep] = struct{}{}
+		s.deps[mod] = append(s.deps[mod], dep)
 	}
 }
 
@@ -228,38 +316,49 @@ func (s *state) findCycles() [][]string {
 	return cycles
 }
 
-func (s *state) transitiveReduction() {
+func (s *state) transitiveReduction(logger *slog.Logger, verbose bool) {
 	noPath := make(map[string]map[string]struct{}) // [path][path]
 
 	// Iterate modules in a stable order
 	mods := slices.Sorted(maps.Keys(s.deps))
 	for _, m := range mods {
-		deps := s.deps[m]
-		s.deps[m] = slices.DeleteFunc(deps, func(d string) bool {
-			// BFS for indirect paths to d, tracking nodes we touch along the way
+		slices.Sort(s.deps[m])
+		for i := 0; i < len(s.deps[m]); {
+			d := s.deps[m][i]
+			// BFS for indirect paths to d, tracking nodes we touch along the way.
+			// Build children from the live slice excluding index i so prior deletions are respected.
+			children := make([]string, 0, len(s.deps[m])-1)
+			children = append(children, s.deps[m][:i]...)
+			children = append(children, s.deps[m][i+1:]...)
+
 			var touched []string
-			// visited prevents BFS from looping on cycles; pre-marking m blocks paths like m→…→m→d from counting as indirect
-			visited := map[string]struct{}{m: {}}
-			children := slices.DeleteFunc(slices.Clone(deps), func(s string) bool { return s == d }) // exclude direct
-			for len(children) > 0 {
+			visited := make(map[string]struct{})
+			hitSource := false
+			found := false
+			for len(children) > 0 && !found {
 				var next []string
 				for _, child := range children {
+					// Check target before source so redundant self-loops (m -> ... -> m) are removed.
+					if child == d {
+						found = true
+						break
+					}
+					// Block paths like m -> ... -> m -> d from counting as indirect, and record
+					// that m constrained this search so we don't poison noPath.
+					if child == m {
+						hitSource = true
+						continue
+					}
 					if _, ok := visited[child]; ok {
 						continue
 					}
 					visited[child] = struct{}{}
 					touched = append(touched, child)
 
-					if child == d {
-						if *verbose {
-							slog.Info("Excluding transitive edge", "mod", m, "dep", d)
-						}
-						return true // found an indirect path, so remove this edge
-					}
 					if none, ok := noPath[child]; ok {
 						if _, ok2 := none[d]; ok2 {
-							if *verbose {
-								slog.Info("Skipping known disconnected nodes", "mod", child, "dep", d)
+							if verbose {
+								logger.Info("Skipping known disconnected nodes", "mod", child, "dep", d)
 							}
 							continue // known not to lead to d
 						}
@@ -268,17 +367,28 @@ func (s *state) transitiveReduction() {
 				}
 				children = next
 			}
-			// none of the touched nodes have direct paths
-			for _, t := range touched {
-				none, ok := noPath[t]
-				if !ok {
-					none = make(map[string]struct{})
-					noPath[t] = none
+
+			if found {
+				if verbose {
+					logger.Info("Excluding transitive edge", "mod", m, "dep", d)
 				}
-				none[d] = struct{}{}
+				s.deps[m] = slices.Delete(s.deps[m], i, i+1)
+				continue
 			}
-			return false
-		})
+
+			// Only cache negative reachability when m did not block any path.
+			if !hitSource {
+				for _, t := range touched {
+					none, ok := noPath[t]
+					if !ok {
+						none = make(map[string]struct{})
+						noPath[t] = none
+					}
+					none[d] = struct{}{}
+				}
+			}
+			i++
+		}
 	}
 }
 

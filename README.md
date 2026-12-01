@@ -5,20 +5,24 @@
 ```shell
 $ modgraph --help
 Usage of modgraph:
-  -v	verbose mode
-  -prefix string
-   	prefix to filter
   -detect-cycles
-   	fail if the module-name graph (versions collapsed) contains cycles
+    	fail if the module-name graph (versions collapsed) contains cycles
+  -prefix string
+    	prefix to filter
+  -v	verbose mode
 ```
+
+`-prefix` should omit the URL scheme (`https://`) and typically end with `/` (for example, `github.com/smartcontractkit/`).
 
 ```shell
 go mod graph | modgraph -prefix github.com/smartcontractkit/
 ```
 
 ```shell
-go mod graph | modgraph -prefix github.com/smartcontractkit/ -detect-cycles # fail if there any import cycles between modules
+go mod graph | modgraph -prefix github.com/smartcontractkit/ -detect-cycles # fail if there are any import cycles between modules
 ```
+
+`modgraph` outputs the indented Mermaid flowchart body (without the leading `flowchart` header line).
 
 ## Example
 
